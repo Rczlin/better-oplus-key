@@ -11,6 +11,7 @@ import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.os.Looper;
 import android.os.SystemClock;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -18,14 +19,14 @@ import java.util.List;
  *   MediaLaunch --recent          与控制中心空卡片的播放键相同：解冻并继续最近的历史播放器
  *   MediaLaunch <包名> [等待毫秒] 拉起指定应用：在历史里就按控制中心方式继续；否则对它的会话 play()；
  *                                 再不行把“播放”媒体键显式发给它的接收器，后台起播。全程不打开界面。
+ *   MediaLaunch --resume          有暂停的会话时：对控制中心卡片显示的那个会话 play()
  *   MediaLaunch --list            列出系统记录的历史播放器（诊断用）
- * 每一步发出“播放”后都会确认会话真的进入播放状态，确认不了返回 1，由 media.sh 再交给系统媒体按键兜底。
- * 输出：media.launch=history|session|button|timeout|none|error，media.app=…，media.via=event|token|button，media.error=…
+ * 发出“播放”后确认会话真的进入播放状态，只对同一个应用补救；已发出但没确认到时输出 pending，
+ * media.sh 不会再把“播放”交给系统（那会落到别的应用上）。只有什么都没发出去（none/error）才返回 1。
+ * 输出：media.launch=history|session|button|pending|none|error，media.app=…，media.via=event|token|button，media.error=…
  */
 public final class MediaLaunch {
     private MediaLaunch() {}
-
-    private static final long CONFIRM_MS = 3000;
 
     public static void main(String[] argv) {
         int status;
@@ -49,6 +50,9 @@ public final class MediaLaunch {
                 case RECENT:
                     status = recent(ctx, msm, userId) ? 0 : 1;
                     break;
+                case RESUME:
+                    status = resumeSession(ctx, msm, userId) ? 0 : 1;
+                    break;
                 default:
                     status = app(ctx, msm, userId, a) ? 0 : 1;
             }
@@ -61,6 +65,58 @@ public final class MediaLaunch {
         }
         System.out.flush();
         System.exit(status);
+    }
+
+    /**
+     * 有会话但都没在播放（暂停）时：与控制中心卡片一样，对它显示的那个会话 play()。
+     * 选哪个：历史播放器顺序里最靠前、且有活动会话的应用；否则系统会话栈第一个（最近活动的）。
+     * 没有可控的活动会话时输出 media.launch=none（media.sh 再按“没有播放时”的设置处理）。
+     */
+    private static boolean resumeSession(Context ctx, MediaSessionManager msm, int userId) {
+        if (msm == null) {
+            out("media.launch", "none");
+            out("media.error", "no MediaSessionManager");
+            return false;
+        }
+        List<MediaController> active = new ArrayList<>();
+        for (MediaController c : msm.getActiveSessions(null)) {
+            PlaybackState st = c.getPlaybackState();
+            if (st == null) continue;
+            int v = st.getState();
+            if (v == PlaybackState.STATE_NONE || v == PlaybackState.STATE_STOPPED || v == PlaybackState.STATE_ERROR) continue;
+            if (isPlaying(c)) {
+                out("media.app", c.getPackageName());
+                out("media.launch", "session");
+                return true;
+            }
+            active.add(c);
+        }
+        if (active.isEmpty()) {
+            out("media.launch", "none");
+            out("media.error", "no active session");
+            return false;
+        }
+        MediaController pick = active.get(0);
+        try {
+            outer:
+            for (OplusMedia.Player p : OplusMedia.available() ? OplusMedia.history() : new ArrayList<OplusMedia.Player>()) {
+                for (MediaController c : active) {
+                    if (p.pkg.equals(c.getPackageName())) {
+                        pick = c;
+                        break outer;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // 历史接口不可用：用会话栈顺序
+        }
+        String pkg = pick.getPackageName();
+        out("media.app", pkg);
+        OplusMedia.unfreeze(ctx, pkg, userId);
+        pick.getTransportControls().play();
+        out("media.via", "session");
+        out("media.launch", waitPlaying(msm, pkg, CONFIRM_MS) ? "session" : "pending");
+        return true;
     }
 
     private static boolean recent(Context ctx, MediaSessionManager msm, int userId) throws Exception {
@@ -78,23 +134,34 @@ public final class MediaLaunch {
         return resumeHistory(ctx, msm, userId, history.get(0));
     }
 
+    /**
+     * 控制中心空卡片的播放键：对历史第一项解冻并发“播放”事件，界面转圈最多等 20 秒。
+     * 冻结过的应用冷启动常要好几秒，所以这里耐心等，期间只对同一个应用补救
+     * （会话出现但没播 → play()；一直没有会话 → 把播放键发给它自己的接收器），
+     * 绝不再把“播放”交给系统的其他应用，避免恢复错应用。
+     */
     private static boolean resumeHistory(Context ctx, MediaSessionManager msm, int userId, OplusMedia.Player p) throws Exception {
         OplusMedia.unfreeze(ctx, p.pkg, userId);
         out("media.app", p.pkg);
+        boolean sent;
         try {
             out("media.via", OplusMedia.resume(ctx, p));
-            if (waitPlaying(msm, p.pkg, CONFIRM_MS)) {
-                out("media.launch", "history");
-                return true;
-            }
+            sent = true;
         } catch (Throwable t) {
             out("media.warn", "history event: " + t);
+            sent = false;
         }
-        // 事件没让它播起来：直接把“播放”媒体键发给它自己的接收器（后台启动，不打开界面）
-        return button(ctx, msm, p.pkg, WAIT_BUTTON_MS);
+        if (!sent) {
+            if (!sendButton(ctx, p.pkg)) return noReceiver(p.pkg);
+            out("media.via", "button");
+        }
+        return settle(ctx, msm, p.pkg, CONFIRM_HISTORY_MS, sent, "history");
     }
 
-    private static final long WAIT_BUTTON_MS = 5000;
+    private static final long CONFIRM_MS = 3000;
+    private static final long CONFIRM_HISTORY_MS = 10000;
+    private static final long NUDGE_MS = 3000;
+    private static final long BUTTON_AFTER_MS = 4000;
 
     /** 指定应用：全程不打开应用界面，与控制中心一致只在后台让它播放。 */
     private static boolean app(Context ctx, MediaSessionManager msm, int userId, MediaLaunchArgs a) throws Exception {
@@ -109,26 +176,66 @@ public final class MediaLaunch {
             }
         }
         OplusMedia.unfreeze(ctx, a.pkg, userId);
-        if (play(msm, a.pkg) && waitPlaying(msm, a.pkg, CONFIRM_MS)) {
-            out("media.launch", "session");
+        long wait = Math.max(a.waitMs, CONFIRM_HISTORY_MS);
+        if (play(msm, a.pkg)) {
+            out("media.via", "session");
+            return settle(ctx, msm, a.pkg, wait, true, "session");
+        }
+        if (!sendButton(ctx, a.pkg)) return noReceiver(a.pkg);
+        out("media.via", "button");
+        return settle(ctx, msm, a.pkg, wait, false, "button");
+    }
+
+    /**
+     * 发出“播放”后等它真的播起来，只对同一个应用补救。
+     * 播起来 → media.launch=<how>；等不到 → media.launch=pending（已发出，不再交给别的应用）。
+     */
+    private static boolean settle(Context ctx, MediaSessionManager msm, String pkg, long waitMs, boolean mayButton, String how) {
+        if (msm == null) {
+            SystemClock.sleep(1000);
+            out("media.confirm", "skip");
+            out("media.launch", how);
             return true;
         }
-        return button(ctx, msm, a.pkg, Math.max(a.waitMs, 1000));
+        long t0 = SystemClock.elapsedRealtime();
+        boolean nudged = false;
+        boolean buttoned = !mayButton;
+        while (SystemClock.elapsedRealtime() - t0 < waitMs) {
+            MediaController c = find(msm, pkg);
+            if (isPlaying(c)) {
+                out("media.launch", how);
+                return true;
+            }
+            long dt = SystemClock.elapsedRealtime() - t0;
+            if (c != null && !nudged && dt >= NUDGE_MS) {
+                c.getTransportControls().play();
+                nudged = true;
+                out("media.nudge", "play");
+            }
+            if (c == null && !buttoned && dt >= BUTTON_AFTER_MS) {
+                buttoned = true;
+                if (sendButton(ctx, pkg)) out("media.nudge", "button");
+            }
+            SystemClock.sleep(200);
+        }
+        out("media.launch", "pending");
+        return true;
+    }
+
+    private static boolean noReceiver(String pkg) {
+        out("media.launch", "none");
+        out("media.error", pkg + " has no media button receiver");
+        return false;
     }
 
     /**
      * 把 KEYCODE_MEDIA_PLAY 显式发给应用声明的媒体按键接收器（androidx MediaButtonReceiver 等），
      * 它会在后台启动自己的播放服务并开始播放，和耳机按键唤起一样，不会打开界面。
-     * 之后若出现会话但没在播放，再补一次 play()。
      */
-    private static boolean button(Context ctx, MediaSessionManager msm, String pkg, long waitMs) {
+    private static boolean sendButton(Context ctx, String pkg) {
         Intent q = new Intent(Intent.ACTION_MEDIA_BUTTON).setPackage(pkg);
         List<ResolveInfo> receivers = ctx.getPackageManager().queryBroadcastReceivers(q, PackageManager.MATCH_ALL);
-        if (receivers.isEmpty()) {
-            out("media.launch", "none");
-            out("media.error", pkg + " has no media button receiver");
-            return false;
-        }
+        if (receivers.isEmpty()) return false;
         long now = SystemClock.uptimeMillis();
         for (ResolveInfo r : receivers) {
             for (int action : new int[] {KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
@@ -139,28 +246,7 @@ public final class MediaLaunch {
                 ctx.sendBroadcast(i);
             }
         }
-        out("media.via", "button");
-        long deadline = SystemClock.elapsedRealtime() + waitMs;
-        boolean nudged = false;
-        while (SystemClock.elapsedRealtime() < deadline) {
-            MediaController c = find(msm, pkg);
-            if (isPlaying(c)) {
-                out("media.launch", "button");
-                return true;
-            }
-            if (c != null && !nudged && SystemClock.elapsedRealtime() > deadline - waitMs + 1500) {
-                c.getTransportControls().play();
-                nudged = true;
-            }
-            if (msm == null) {
-                out("media.confirm", "skip");
-                out("media.launch", "button");
-                return true;
-            }
-            SystemClock.sleep(200);
-        }
-        out("media.launch", "timeout");
-        return false;
+        return true;
     }
 
     private static MediaController find(MediaSessionManager msm, String pkg) {

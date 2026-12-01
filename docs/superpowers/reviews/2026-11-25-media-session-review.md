@@ -29,3 +29,9 @@
 - 伴生组件 `OplusMedia`（反射调用上述框架类）+ `MediaLaunch --recent|--list|<pkg>`：解冻、发事件，事件失败时用历史 token 直接 `play()`；之后最多 3 秒确认会话进入播放，否则返回 1，media.sh 退回 `dispatch play`。
 - 新增 `AppList`（root 读取启动器应用的名称、图标、是否声明 MediaBrowserService/媒体按键接收器），WebUI `AppPicker` 底部列表选择。
 - 未真机验证：uid 0 调用 `OplusMediaControlManager.sendEvent` 是否被权限拦截；历史列表顺序是否最近在前。
+
+## 0.5.14 补充（2026-12-01）
+
+- 确认调用点：`OplusQsBaseMediaPanelView.resetButtonEnableState` 在没有活动卡片时把 `historyList.get(0)` 绑定到播放键（`bindDevice$1`），点击后在后台线程执行 `handleDefaultClickListener$2$1` → `OplusQsMediaUtil.handleResumeApp`，界面加载动画最长 20 秒。`historyList` 来自 `getHistoryPlayList`（按 包名_playerId_token 去重，超级省电时过滤）。
+- 0.5.13 的问题：历史恢复只确认 3 秒，失败后 media.sh 会 `dispatch play`，系统把它交给“最近的媒体按键接收者”，可能是别的应用（恢复错应用）。暂停状态（state 1）一直盲发 `dispatch play`，会落到冻结或不对的会话上（不恢复）。
+- 0.5.14：MediaLaunch 新增 `--resume`（暂停会话按历史顺序挑选并 `play()`）；历史恢复等 10 秒，3 秒补 `play()`、4 秒仍无会话补媒体按键广播，只针对同一应用；发出过“播放”但没确认时输出 `media.launch=pending`，media.sh 不再兜底。

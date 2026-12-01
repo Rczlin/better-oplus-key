@@ -62,16 +62,18 @@ esac
 # 从 ColorOS 媒体中心的历史播放器里取最近一个，先解冻再发送“播放”，并确认真的开始播放。
 APK="$MODDIR/companion/island.apk"
 run_launch() {
+  ERR=
   [ -f "$APK" ] || return 1
   OUT=$(app_process "-Djava.class.path=$APK" /system/bin --nice-name=sidekey-media \
     io.github.rczlin.sidekey.island.MediaLaunch "$@" 2>&1)
   case "$OUT" in
-    *media.launch=history*|*media.launch=session*|*media.launch=button*)
+    *media.launch=history*|*media.launch=session*|*media.launch=button*|*media.launch=pending*)
       WHO=$(echo "$OUT" | sed -n 's/^media\.app=//p' | head -n 1)
       HOW=$(echo "$OUT" | sed -n 's/^media\.launch=//p' | head -n 1)
       echo "media=launch via=$HOW app=$WHO"
       exit 0 ;;
   esac
+  # 只有伴生组件什么都没发出去（none/error）才会走到这里，调用方可以安全兜底
   ERR=$(echo "$OUT" | sed -n 's/^media\.error=//p' | head -n 1)
   [ -n "$ERR" ] && echo "media.error=$ERR"
   return 1
@@ -79,7 +81,7 @@ run_launch() {
 
 launch_recent() {
   run_launch --recent
-  # 没有历史播放器或确认失败：交给系统的最近媒体按键接收者
+  # 伴生组件没发出任何“播放”（没有历史播放器、不可用）：交给系统的最近媒体按键接收者
   VERB=play
 }
 
@@ -92,6 +94,16 @@ launch_app() {
 STATE=0
 session_state
 STATE=$?
+# 有会话但都没在播放：像控制中心卡片一样对它显示的那个会话 play()（先解冻），
+# 而不是盲发系统媒体键（会落到被冻结或别的应用上，看起来“没恢复”或“恢复错了”）。
+# dumpsys 里只剩不活动的旧会话时，控制中心显示的是空卡片，按“没有播放时”处理。
+if [ "$STATE" -eq 1 ]; then
+  case "$VERB" in
+    toggle|play)
+      if run_launch --resume; then :; fi
+      case "$ERR" in *"no active session"*) STATE=3 ;; esac ;;
+  esac
+fi
 if [ "$STATE" -eq 3 ]; then
   case "$VERB" in
     toggle|play)

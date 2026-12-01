@@ -28,9 +28,13 @@ echo "$*" >> "$STUB/input.log"
 """,
     "app_process": r"""#!/bin/sh
 echo "$*" >> "$STUB/app_process.log"
-if [ -f "$STUB/launch_timeout" ]; then echo "media.launch=timeout"; echo "media.error=no history player"; exit 1; fi
+if [ -f "$STUB/launch_timeout" ]; then echo "media.launch=none"; echo "media.error=no history player"; exit 1; fi
 case "$*" in
-  *--recent*) echo "media.app=com.heytap.music"; echo "media.via=event"; echo "media.launch=history" ;;
+  *--resume*)
+    if [ -f "$STUB/no_active" ]; then echo "media.launch=none"; echo "media.error=no active session"; exit 1; fi
+    echo "media.app=com.netease.cloudmusic"; echo "media.via=session"; echo "media.launch=session" ;;
+  *--recent*) if [ -f "$STUB/pending" ]; then echo "media.app=com.heytap.music"; echo "media.via=event"; echo "media.launch=pending"; exit 0; fi
+    echo "media.app=com.heytap.music"; echo "media.via=event"; echo "media.launch=history" ;;
   *) echo "media.app=$5"; echo "media.via=button"; echo "media.launch=button" ;;
 esac
 """,
@@ -169,6 +173,41 @@ class MediaScriptTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("media.error=no history player", out)
         self.assertEqual(self.log("cmd"), "media_session dispatch play\n")
+
+    def test_paused_session_resumed_like_control_center_card(self):
+        self.apk()
+        self.dumpsys(NEW_PAUSED)
+        rc, out = self.run_media("toggle")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("media=launch via=session app=com.netease.cloudmusic", out)
+        self.assertIn("MediaLaunch --resume", self.log("app_process"))
+        self.assertEqual(self.log("cmd"), "")
+
+    def test_only_stale_sessions_follow_idle_setting(self):
+        self.apk()
+        (self.stub / "no_active").touch()
+        self.dumpsys(NEW_PAUSED)
+        rc, out = self.run_media("toggle")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("MediaLaunch --recent", self.log("app_process"))
+        self.assertIn("media=launch via=history", out)
+        self.assertEqual(self.log("cmd"), "")
+
+    def test_unconfirmed_resume_never_hands_play_to_another_app(self):
+        self.apk()
+        (self.stub / "pending").touch()
+        self.dumpsys(self.EMPTY)
+        rc, out = self.run_media("toggle")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("media=launch via=pending app=com.heytap.music", out)
+        self.assertEqual(self.log("cmd") + self.log("input"), "")
+
+    def test_paused_pause_and_skip_still_dispatch(self):
+        self.apk()
+        self.dumpsys(NEW_PAUSED)
+        self.run_media("next")
+        self.assertEqual(self.log("cmd"), "media_session dispatch next\n")
+        self.assertEqual(self.log("app_process"), "")
 
     def test_idle_skip_keys_do_nothing(self):
         self.dumpsys(self.EMPTY)
